@@ -1,222 +1,219 @@
 from __future__ import annotations
 
-import asyncio
-import json
+import logging
 import re
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from .client import CarrierAPIError, CarrierClient, RateLimitError
 from .config import (
-    OUTPUT_DIR, MAX_JOB_SIZE, PROGRESS_SAVE_EVERY, RESULTS_SAVE_EVERY,
+    API_TOKEN,
+    CORS_ORIGINS,
     DEFAULT_REQUEST_DELAY,
+    MAX_JOB_SIZE,
+    MAX_REQUEST_BODY_BYTES,
+    OUTPUT_DIR,
 )
+from .jobs import RESUMABLE_STATUSES, TERMINAL_STATUSES, JobManager, JobStateError, sort_records
 from .job_store import (
-    job_dir, save_job, save_record, save_results, load_job, load_results,
-    load_all_records, load_record, write_json,
+    apply_counts,
+    compute_counts,
+    is_valid_job_id,
+    job_dir,
+    load_all_jobs,
+    load_all_records,
+    load_job,
+    load_results,
+    save_job,
+    save_results,
+    utc_now,
 )
-from .schemas import LookupRequest, BatchRequest, JobAccepted
+from .logging_config import configure_logging
+from .schemas import BatchRequest, JobAccepted, LookupRequest
 
+configure_logging()
+log = logging.getLogger("carrier.api")
 
 client = CarrierClient()
-active_tasks: dict[str, asyncio.Task] = {}
+manager = JobManager(client)
+
+MC_DIGITS_RE = re.compile(r"\d{1,10}")
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat()
+# --------------------------------------------------------------------------- #
+# Middleware
+# --------------------------------------------------------------------------- #
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Conservative security headers for a JSON API + static frontend."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        headers = response.headers
+        headers.setdefault("X-Content-Type-Options", "nosniff")
+        headers.setdefault("X-Frame-Options", "DENY")
+        headers.setdefault("Referrer-Policy", "no-referrer")
+        headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
+        if request.url.path.startswith("/api") or request.url.path == "/health":
+            headers.setdefault("Cache-Control", "no-store")
+        return response
 
 
-def _valid_job_id(job_id: str) -> bool:
-    return bool(re.fullmatch(r"[0-9a-f]{32}", job_id))
+class BodySizeLimitMiddleware(BaseHTTPMiddleware):
+    """Reject oversized bodies before they reach the JSON parser."""
+
+    async def dispatch(self, request: Request, call_next):
+        if request.method in {"POST", "PUT", "PATCH"}:
+            length = request.headers.get("content-length")
+            if length and length.isdigit() and int(length) > MAX_REQUEST_BODY_BYTES:
+                return JSONResponse(
+                    {"detail": "Request body is too large."}, status_code=413
+                )
+        return await call_next(request)
 
 
-def _get_job_or_404(job_id: str):
-    if not _valid_job_id(job_id):
-        raise HTTPException(status_code=404, detail="Job not found")
-    job = load_job(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return job
+# --------------------------------------------------------------------------- #
+# Auth
+# --------------------------------------------------------------------------- #
 
+async def require_api_token(authorization: str | None = Header(default=None)) -> None:
+    """Optional shared-secret protection.
 
-def _job_counts(records: list[dict]) -> dict:
-    successful = sum(r.get("lookup_status") == "success" for r in records)
-    not_found = sum(r.get("lookup_status") == "not_found" for r in records)
-    rate_limited = sum(r.get("lookup_status") == "rate_limited" for r in records)
-    failed = sum(r.get("lookup_status") in {"error", "rate_limited"} for r in records)
-    processed = len({str(r.get("mc_number")) for r in records if r.get("mc_number") is not None})
-    return {
-        "processed": processed,
-        "successful": successful,
-        "not_found": not_found,
-        "failed": failed,
-        "rate_limited": rate_limited,
-    }
-
-
-async def process_job(job_id: str):
-    job = load_job(job_id)
-    if not job:
-        active_tasks.pop(job_id, None)
+    When CARRIER_API_TOKEN is unset the API stays open, which is only suitable
+    for localhost or a trusted private network. Set the variable before exposing
+    the service to anything else.
+    """
+    if not API_TOKEN:
         return
+    expected = f"Bearer {API_TOKEN}"
+    import hmac
 
-    start_mc = int(job["start_mc"])
-    end_mc = int(job["end_mc"])
-    delay = float(job.get("request_delay_seconds", DEFAULT_REQUEST_DELAY))
-    records = load_all_records(job_id)
-    records_by_mc = {str(r.get("mc_number")): r for r in records if r.get("mc_number") is not None}
-    job["status"] = "running"
-    job["started_at"] = job.get("started_at") or now()
-    job["resumed_at"] = now() if job.get("resume_count", 0) else job.get("resumed_at")
-    job.pop("error", None)
-    job.pop("paused_reason", None)
-    save_job(job)
+    if not authorization or not hmac.compare_digest(authorization, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid API token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
-    try:
-        since_progress_save = 0
-        since_results_save = 0
-        for mc_int in range(start_mc, end_mc + 1):
-            mc = str(mc_int)
-            existing = records_by_mc.get(mc)
-            # Successful and genuinely not-found results are immutable for resume.
-            # Error/rate-limited records are retried and overwritten.
-            if existing and existing.get("lookup_status") in {"success", "not_found"}:
-                continue
 
-            job["current_mc"] = mc_int
-            try:
-                record = await client.lookup(mc)
-            except RateLimitError as exc:
-                record = {
-                    "mc_number": mc,
-                    "lookup_status": "rate_limited",
-                    "error": str(exc),
-                    "error_type": exc.kind,
-                    "http_status": exc.status_code,
-                    "retryable": True,
-                    "source": "carrierchk.com",
-                }
-                save_record(job_id, record)
-                records_by_mc[mc] = record
-                records = list(records_by_mc.values())
-                counts = _job_counts(records)
-                job.update(counts)
-                job["status"] = "paused"
-                job["paused_at"] = now()
-                job["paused_reason"] = "CarrierCHK continued returning HTTP 429 after configured retries. Resume later to retry this MC number."
-                job["next_mc"] = mc_int
-                job["updated_at"] = now()
-                save_job(job)
-                save_results(job_id, sorted(records, key=lambda r: int(r.get("mc_number", 0))))
-                return
-            except CarrierAPIError as exc:
-                record = {
-                    "mc_number": mc,
-                    "lookup_status": "error",
-                    "error": str(exc),
-                    "error_type": exc.kind,
-                    "http_status": exc.status_code,
-                    "retryable": exc.retryable,
-                    "source": "carrierchk.com",
-                }
-            except Exception as exc:
-                record = {
-                    "mc_number": mc,
-                    "lookup_status": "error",
-                    "error": f"Unexpected {type(exc).__name__}: {exc}",
-                    "error_type": "internal_error",
-                    "source": "carrierchk.com",
-                }
+# --------------------------------------------------------------------------- #
+# App
+# --------------------------------------------------------------------------- #
 
-            save_record(job_id, record)
-            records_by_mc[mc] = record
-            records = list(records_by_mc.values())
-            since_progress_save += 1
-            since_results_save += 1
-            job.update(_job_counts(records))
-            job["updated_at"] = now()
-            job["current_mc"] = mc_int
+def _mark_interrupted_jobs() -> int:
+    """Jobs left running/queued by a previous process become resumable."""
+    recovered = 0
+    for job in load_all_jobs():
+        if job.get("status") not in {"running", "queued"}:
+            continue
+        apply_counts(job, compute_counts(load_all_records(job["job_id"])))
+        job["status"] = "paused"
+        job["paused_at"] = utc_now()
+        job["paused_reason"] = (
+            "The backend restarted while this job was active. "
+            "Resume to continue from the records already saved."
+        )
+        job["updated_at"] = utc_now()
+        try:
+            from .job_store import save_job_sync
 
-            if since_progress_save >= PROGRESS_SAVE_EVERY:
-                save_job(job)
-                since_progress_save = 0
-            if since_results_save >= RESULTS_SAVE_EVERY:
-                save_results(job_id, sorted(records, key=lambda r: int(r.get("mc_number", 0))))
-                since_results_save = 0
-
-            if mc_int < end_mc and delay > 0:
-                await asyncio.sleep(delay)
-
-        records = list(records_by_mc.values())
-        job.update(_job_counts(records))
-        job["status"] = "completed"
-        job["next_mc"] = None
-        job["finished_at"] = now()
-        job["updated_at"] = now()
-        job.pop("paused_reason", None)
-        save_job(job)
-        save_results(job_id, sorted(records, key=lambda r: int(r.get("mc_number", 0))))
-
-    except asyncio.CancelledError:
-        records = load_all_records(job_id)
-        job.update(_job_counts(records))
-        job["status"] = "cancelled"
-        job["cancelled_at"] = now()
-        job["updated_at"] = now()
-        save_job(job)
-        save_results(job_id, records)
-        raise
-    except Exception as exc:
-        job["status"] = "failed"
-        job["error"] = f"{type(exc).__name__}: {exc}"
-        job["finished_at"] = now()
-        save_job(job)
-        save_results(job_id, load_all_records(job_id))
-    finally:
-        active_tasks.pop(job_id, None)
+            save_job_sync(job)
+        except OSError:
+            log.exception("startup_recovery_failed", extra={"job_id": job.get("job_id")})
+            continue
+        recovered += 1
+        log.info("job_recovered", extra={"job_id": job.get("job_id"),
+                                         "processed": job.get("processed")})
+    return recovered
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     await client.start()
-    # Jobs marked running when the process died are recoverable via Resume.
-    jobs_root = OUTPUT_DIR / "jobs"
-    if jobs_root.exists():
-        for path in jobs_root.glob("*/job.json"):
-            try:
-                job = json.loads(path.read_text(encoding="utf-8"))
-                if job.get("status") in {"running", "queued"}:
-                    job["status"] = "paused"
-                    job["paused_at"] = now()
-                    job["paused_reason"] = "Backend restarted while this job was active. Resume to continue from saved records."
-                    records = load_all_records(job["job_id"])
-                    job.update(_job_counts(records))
-                    save_job(job)
-                    save_results(job["job_id"], records)
-            except (OSError, ValueError, KeyError):
-                continue
+    _mark_interrupted_jobs()
+    log.info("startup", extra={"output_dir": str(OUTPUT_DIR), "max_job_size": MAX_JOB_SIZE,
+                               "auth_enabled": bool(API_TOKEN)})
     try:
         yield
     finally:
-        for task in list(active_tasks.values()):
-            task.cancel()
-        if active_tasks:
-            await asyncio.gather(*active_tasks.values(), return_exceptions=True)
+        log.info("shutdown_begin", extra={"active_jobs": manager.active_job_ids})
+        await manager.shutdown()
         await client.close()
+        log.info("shutdown_complete")
 
 
 app = FastAPI(
     title="Carrier Lookup CRM API",
     description="Batch MC-number lookup using the CarrierCHK carrier endpoint.",
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(CORS_ORIGINS),
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "Content-Type"],
+        allow_credentials=False,
+        max_age=600,
+    )
+
+app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
+
+
+@app.exception_handler(JobStateError)
+async def _job_state_error(request: Request, exc: JobStateError):
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status_code)
+
+
+@app.exception_handler(Exception)
+async def _unhandled_error(request: Request, exc: Exception):
+    # Never leak tracebacks or internal paths to API clients.
+    log.exception("unhandled_error", extra={"path": request.url.path})
+    return JSONResponse({"detail": "Internal server error."}, status_code=500)
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+def _get_job_or_404(job_id: str) -> dict:
+    job = load_job(job_id) if is_valid_job_id(job_id) else None
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
+
+
+def _normalize_mc(value: str) -> str:
+    mc = str(value or "").strip().upper()
+    if mc.startswith("MC"):
+        mc = mc[2:].strip()
+    if not MC_DIGITS_RE.fullmatch(mc):
+        raise HTTPException(status_code=422, detail="MC number must be 1-10 digits.")
+    return mc
+
+
+def _upstream_http_error(exc: CarrierAPIError) -> HTTPException:
+    if isinstance(exc, RateLimitError):
+        return HTTPException(status_code=429, detail=exc.user_message)
+    if exc.kind == "access_restricted":
+        return HTTPException(status_code=502, detail=exc.user_message)
+    if exc.kind == "invalid_mc":
+        return HTTPException(status_code=422, detail=exc.user_message)
+    return HTTPException(status_code=502, detail=exc.user_message)
+
+
+# --------------------------------------------------------------------------- #
+# Meta
+# --------------------------------------------------------------------------- #
 
 @app.get("/")
 async def root():
@@ -228,113 +225,243 @@ async def root():
         "max_batch_size": MAX_JOB_SIZE,
         "default_request_delay_seconds": DEFAULT_REQUEST_DELAY,
         "storage": "JSON files",
+        "auth_required": bool(API_TOKEN),
     }
 
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "timestamp": now(), "carrier_client_ready": client._client is not None}
+    return {
+        "status": "healthy",
+        "timestamp": utc_now(),
+        "carrier_client_ready": client.ready,
+        "active_jobs": len(manager.active_job_ids),
+    }
 
 
-@app.post("/api/lookup")
+# --------------------------------------------------------------------------- #
+# Lookup
+# --------------------------------------------------------------------------- #
+
+@app.post("/api/lookup", dependencies=[Depends(require_api_token)])
 async def lookup_one(request: LookupRequest):
-    mc = request.mc_number.strip().upper().removeprefix("MC").strip()
-    if not mc.isdigit():
-        raise HTTPException(status_code=422, detail="MC number must contain digits only")
+    mc = _normalize_mc(request.mc_number)
     try:
         return await client.lookup(mc)
-    except RateLimitError as exc:
-        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except CarrierAPIError as exc:
-        raise HTTPException(status_code=502, detail={"message": str(exc), "kind": exc.kind, "http_status": exc.status_code}) from exc
+        log.warning("single_lookup_failed", extra={"mc": mc, "kind": exc.kind})
+        raise _upstream_http_error(exc) from exc
 
 
-@app.post("/api/jobs", response_model=JobAccepted, status_code=202)
+# --------------------------------------------------------------------------- #
+# Jobs
+# --------------------------------------------------------------------------- #
+
+@app.post("/api/jobs", response_model=JobAccepted, status_code=202,
+          dependencies=[Depends(require_api_token)])
 async def create_job(request: BatchRequest):
     total = request.end_mc - request.start_mc + 1
     if total > MAX_JOB_SIZE:
         raise HTTPException(status_code=422, detail=f"Maximum job size is {MAX_JOB_SIZE:,} MC numbers")
+
     job_id = uuid.uuid4().hex
     job = {
-        "job_id": job_id, "start_mc": request.start_mc, "end_mc": request.end_mc,
-        "total": total, "processed": 0, "successful": 0, "not_found": 0,
-        "failed": 0, "rate_limited": 0, "status": "queued",
+        "job_id": job_id,
+        "start_mc": request.start_mc,
+        "end_mc": request.end_mc,
+        "total": total,
+        "processed": 0,
+        "successful": 0,
+        "not_found": 0,
+        "failed": 0,
+        "rate_limited": 0,
+        "status": "queued",
         "request_delay_seconds": request.request_delay_seconds,
-        "created_at": now(), "resume_count": 0,
+        "created_at": utc_now(),
+        "updated_at": utc_now(),
+        "resume_count": 0,
     }
-    save_job(job)
-    task = asyncio.create_task(process_job(job_id))
-    active_tasks[job_id] = task
-    return JobAccepted(job_id=job_id, start_mc=request.start_mc, end_mc=request.end_mc, total=total, status="queued")
+    await save_job(job)
+    log.info("job_created", extra={"job_id": job_id, "range": f"{request.start_mc}-{request.end_mc}",
+                                   "total": total, "delay_s": request.request_delay_seconds})
+    manager.start(job)
+    return JobAccepted(
+        job_id=job_id,
+        start_mc=request.start_mc,
+        end_mc=request.end_mc,
+        total=total,
+        status="queued",
+    )
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs", dependencies=[Depends(require_api_token)])
+async def list_jobs():
+    # Counters live in job.json and are maintained incrementally, so this is a
+    # cheap directory listing rather than a scan of every record file.
+    return {"jobs": load_all_jobs()}
+
+
+@app.get("/api/stats", dependencies=[Depends(require_api_token)])
+async def stats():
+    """Aggregate totals derived only from persisted job summaries."""
+    jobs = load_all_jobs()
+    totals = {
+        "jobs": len(jobs),
+        "queued": 0,
+        "running": 0,
+        "paused": 0,
+        "completed": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "records_processed": 0,
+        "successful": 0,
+        "not_found": 0,
+        "failed_records": 0,
+        "rate_limited": 0,
+    }
+    for job in jobs:
+        status = job.get("status")
+        if status in totals:
+            totals[status] += 1
+        totals["records_processed"] += int(job.get("processed") or 0)
+        totals["successful"] += int(job.get("successful") or 0)
+        totals["not_found"] += int(job.get("not_found") or 0)
+        totals["failed_records"] += int(job.get("failed") or 0)
+        totals["rate_limited"] += int(job.get("rate_limited") or 0)
+    return totals
+
+
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(require_api_token)])
 async def get_job(job_id: str):
+    return _get_job_or_404(job_id)
+
+
+@app.get("/api/jobs/{job_id}/results", dependencies=[Depends(require_api_token)])
+async def get_job_results(
+    job_id: str,
+    limit: int | None = Query(default=None, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
+    q: str | None = Query(default=None, max_length=120),
+    status: str | None = Query(default=None, max_length=40),
+    classification: str | None = Query(default=None, max_length=60),
+):
+    """Records for one job.
+
+    Without `limit` the full set is returned (original behaviour). The
+    dashboard uses `limit`/`offset` with server-side filtering so large jobs
+    never need thousands of rows in the browser at once.
+    """
     job = _get_job_or_404(job_id)
-    # Reconcile counters from durable per-MC files for accurate dashboard progress.
-    records = load_all_records(job_id)
-    job.update(_job_counts(records))
-    return job
+    records = sort_records(load_results(job_id))
+
+    if q:
+        needle = q.strip().lower()
+        records = [
+            record
+            for record in records
+            if needle
+            in " ".join(
+                str(value or "")
+                for value in (
+                    record.get("mc_number"),
+                    record.get("dot_number"),
+                    (record.get("company") or {}).get("legal_name"),
+                    (record.get("company") or {}).get("dba_name"),
+                    (record.get("business_classification") or {}).get("display_label"),
+                )
+            ).lower()
+        ]
+    if status and status != "all":
+        records = [record for record in records if record.get("lookup_status") == status]
+    if classification and classification != "all":
+        records = [
+            record
+            for record in records
+            if (record.get("business_classification") or {}).get("display_category") == classification
+        ]
+
+    total = len(records)
+    if limit is not None:
+        records = records[offset : offset + limit]
+
+    return {
+        "job_id": job_id,
+        "status": job["status"],
+        "count": len(records),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "results": records,
+    }
 
 
-@app.get("/api/jobs/{job_id}/results")
-async def get_job_results(job_id: str):
-    job = _get_job_or_404(job_id)
-    records = load_results(job_id)
-    return {"job_id": job_id, "status": job["status"], "count": len(records), "results": records}
+@app.get("/api/jobs/{job_id}/records/{mc_number}", dependencies=[Depends(require_api_token)])
+async def get_job_record(job_id: str, mc_number: str):
+    _get_job_or_404(job_id)
+    from .job_store import load_record
+
+    record = load_record(job_id, _normalize_mc(mc_number))
+    if not record:
+        raise HTTPException(status_code=404, detail="Record not found")
+    return record
 
 
-@app.get("/api/jobs/{job_id}/download")
+@app.get("/api/jobs/{job_id}/download", dependencies=[Depends(require_api_token)])
 async def download_job_results(job_id: str):
     job = _get_job_or_404(job_id)
+    # Read-only: the aggregate snapshot is refreshed at completion/pause, and
+    # load_results falls back to the durable per-record files.
+    records = sort_records(load_results(job_id))
+    if not (job_dir(job_id) / "results.json").exists():
+        await save_results(job_id, records)
     path = job_dir(job_id) / "results.json"
-    save_results(job_id, load_results(job_id))
-    return FileResponse(path, media_type="application/json", filename=f"carrierchk_mc_{job['start_mc']}_{job['end_mc']}.json")
+    return FileResponse(
+        path,
+        media_type="application/json",
+        filename=f"carrierchk_mc_{job['start_mc']}_{job['end_mc']}.json",
+    )
 
 
-@app.post("/api/jobs/{job_id}/resume", response_model=JobAccepted, status_code=202)
+@app.post("/api/jobs/{job_id}/resume", response_model=JobAccepted, status_code=202,
+          dependencies=[Depends(require_api_token)])
 async def resume_job(job_id: str):
     job = _get_job_or_404(job_id)
-    if job.get("status") == "running" or (job_id in active_tasks and not active_tasks[job_id].done()):
+    if manager.is_active(job_id):
         raise HTTPException(status_code=409, detail="Job is already running")
-    if job.get("status") == "completed":
+    status = job.get("status")
+    if status == "completed":
         raise HTTPException(status_code=409, detail="Completed jobs cannot be resumed")
+    if status == "running":
+        raise HTTPException(status_code=409, detail="Job is already running")
+    if status not in RESUMABLE_STATUSES:
+        raise HTTPException(status_code=409, detail=f"A {status} job cannot be resumed")
+
     job["status"] = "queued"
     job["resume_count"] = int(job.get("resume_count", 0)) + 1
-    job["updated_at"] = now()
-    save_job(job)
-    task = asyncio.create_task(process_job(job_id))
-    active_tasks[job_id] = task
-    return JobAccepted(job_id=job_id, start_mc=job["start_mc"], end_mc=job["end_mc"], total=job["total"], status="queued")
+    job["updated_at"] = utc_now()
+    await save_job(job)
+    log.info("job_resumed", extra={"job_id": job_id, "resume_count": job["resume_count"]})
+    manager.start(job, resumed=True)
+    return JobAccepted(
+        job_id=job_id,
+        start_mc=job["start_mc"],
+        end_mc=job["end_mc"],
+        total=job["total"],
+        status="queued",
+    )
 
 
-@app.post("/api/jobs/{job_id}/cancel")
+@app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_api_token)])
 async def cancel_job(job_id: str):
     job = _get_job_or_404(job_id)
-    task = active_tasks.get(job_id)
-    if not task or task.done():
-        if job.get("status") in {"completed", "cancelled", "failed"}:
-            raise HTTPException(status_code=409, detail=f"Job is already {job.get('status')}")
-        job["status"] = "cancelled"
-        job["cancelled_at"] = now()
-        save_job(job)
-        return {"job_id": job_id, "status": "cancelled"}
-    task.cancel()
-    return {"job_id": job_id, "status": "cancelling"}
-
-
-@app.get("/api/jobs")
-async def list_jobs():
-    root = OUTPUT_DIR / "jobs"
-    if not root.exists():
-        return {"jobs": []}
-    jobs = []
-    for path in sorted(root.glob("*/job.json"), key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            job = json.loads(path.read_text(encoding="utf-8"))
-            records = load_all_records(job["job_id"])
-            job.update(_job_counts(records))
-            jobs.append(job)
-        except (OSError, ValueError, KeyError):
-            continue
-    return {"jobs": jobs}
+    if manager.cancel(job_id):
+        log.info("job_cancel_requested", extra={"job_id": job_id})
+        return {"job_id": job_id, "status": "cancelling"}
+    if job.get("status") in TERMINAL_STATUSES:
+        raise HTTPException(status_code=409, detail=f"Job is already {job.get('status')}")
+    job["status"] = "cancelled"
+    job["cancelled_at"] = utc_now()
+    job["updated_at"] = utc_now()
+    await save_job(job)
+    log.info("job_cancelled", extra={"job_id": job_id})
+    return {"job_id": job_id, "status": "cancelled"}

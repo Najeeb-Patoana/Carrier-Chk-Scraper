@@ -1,81 +1,97 @@
-# Carrier Lookup Dashboard (separate frontend)
+# Carrier Lookup CRM — frontend
 
-A standalone React + Vite dashboard for the existing Carrier Lookup FastAPI backend. The frontend and backend remain separate projects and communicate only through the backend's existing HTTP API.
+React + Vite operations console for the Carrier Lookup FastAPI backend. The
+frontend and backend stay separate projects and talk only over HTTP.
 
-## Features
+## Setup
 
-- Overview dashboard with job totals, active jobs, completed jobs, and processed MC count.
-- Batch job creation with inclusive MC range validation (maximum 5,000) and request delay.
-- Jobs list with status, progress, counts, selected-job details, and auto-refresh.
-- Results table with search and lookup-status filters.
-- Carrier detail drawer with company, authority, fleet, insurance, and cargo information.
-- JSON export using the backend download endpoint.
-- Single-MC quick lookup.
-- API health indicator.
-
-## Requirements
-
-- Node.js 20 or newer
-- Existing FastAPI backend running on `http://127.0.0.1:8000`
-
-## Run on Windows PowerShell
-
-Open a new PowerShell terminal in this frontend folder:
-
-```powershell
-Copy-Item .env.example .env
+```bash
+cd frontend
 npm install
+cp .env.example .env    # optional; only needed for a non-default backend
 npm run dev
 ```
 
-Open the Vite URL printed in the terminal (normally `http://127.0.0.1:5173`).
+Open http://127.0.0.1:5173. The dev server proxies `/api` and `/health` to
+`http://127.0.0.1:8000`, so no CORS configuration is required in development.
 
-Keep the backend in its own terminal and its own project folder:
+Start the backend in its own terminal:
 
-```powershell
-# Run this from the backend project folder
+```bash
+cd backend
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-The Vite development server proxies `/api` and `/health` to FastAPI. This avoids adding CORS middleware or mixing frontend code into the backend.
+## Scripts
 
-## Configure a different backend address
+| Command | Purpose |
+|---|---|
+| `npm run dev` | Dev server with API proxy |
+| `npm run build` | Production build into `dist/` |
+| `npm run preview` | Serve the production build locally |
 
-Edit `.env`:
+## Screens
 
-```env
-VITE_API_PROXY_TARGET=http://127.0.0.1:8000
+| Route | Screen |
+|---|---|
+| `#/overview` | Totals, active jobs, single lookup, recent jobs |
+| `#/jobs` | All jobs with status filter |
+| `#/jobs/<jobId>` | Job detail: progress, counters, records, resume/cancel |
+| `#/results?job=<jobId>` | Results explorer: search, filters, pagination, export |
+
+Routing is hash-based so the built bundle works from any static host without
+server rewrite rules, and so a job view can be bookmarked or linked.
+
+## Source layout
+
+```
+src/
+  api.js               fetch wrapper, error flattening, endpoint map
+  format.js            date/number/status formatting helpers
+  useHashRoute.js      hash router
+  components/
+    ui.jsx             status pill, progress, alert, empty state, overlay
+    NewJobDialog.jsx   batch creation with inline validation
+    CarrierDrawer.jsx  full carrier record
+    ResultsTable.jsx   results table + pagination footer
+  pages/
+    OverviewPage.jsx
+    JobsPage.jsx
+    JobDetailPage.jsx
+    ResultsPage.jsx
+  styles.css           design tokens + component styles
 ```
 
-Restart `npm run dev` after changing the environment file.
+## Behaviour worth knowing
+
+* **Polling stops when nothing is in progress.** The shell refreshes every 5 s
+  only while a job is queued/running; the job detail page polls every 3 s while
+  running and 15 s while paused, and stops entirely once the job is terminal.
+* **Stale responses cannot overwrite fresh state.** Every request carries a
+  sequence number; only the newest response is applied.
+* **Results are paginated on the server** (50 per page) with search, lookup
+  status and business-role filters, so a 5,000-record job stays responsive.
+* **Export is a direct download** of the backend's full JSON — the UI never
+  truncates or reshapes exported data.
+* Validation runs before submit and again on the server; the server's message is
+  shown inline when it rejects a job.
 
 ## Production build
 
-```powershell
+```bash
 npm run build
 ```
 
-The static site is generated in `dist/`. Serve `dist/` from any static web server. To call the API from a deployed frontend, configure a same-origin reverse proxy for `/api` and `/health` to the FastAPI service (recommended). If using a different API origin directly, set `VITE_API_BASE_URL` at build time and configure the backend's CORS allowlist for that exact frontend origin.
+Serve `dist/` from any static server and reverse-proxy `/api` and `/health` to
+the FastAPI service (recommended — keeps everything same-origin). If you must
+call a different origin directly, set `VITE_API_BASE_URL` at build time and add
+that exact origin to the backend's `CORS_ALLOW_ORIGINS`.
 
-## Backend compatibility
+## Data interpretation
 
-Uses only existing endpoints:
-
-| Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/health` | API connection status |
-| POST | `/api/lookup` | Single MC lookup |
-| GET | `/api/jobs` | List jobs |
-| POST | `/api/jobs` | Create batch job |
-| GET | `/api/jobs/{job_id}` | Job progress |
-| GET | `/api/jobs/{job_id}/results` | Available normalized records |
-| GET | `/api/jobs/{job_id}/download` | Download JSON |
-
-No FastAPI files, schemas, routes, or backend dependencies are changed.
-
-## Notes
-
-- Job and result views refresh every 5 seconds while the dashboard is open.
-- The backend rewrites aggregate `results.json` every 25 processed records. During an active job, the progress counter may therefore be ahead of the currently available results count. Individual records are still saved by the backend.
-- The backend currently runs jobs in memory. Keep the FastAPI process running until long jobs finish; restarting it interrupts active work.
-- Authority and insurance details are presented as returned/normalized data, not as a guarantee of dispatch eligibility. Verify critical operating authority and insurance with FMCSA.
+Carrier role, authority and insurance labels are normalized from provider data.
+Active authority drives the carrier/broker classification; historical authority
+is labelled separately and never presented as current. A returned insurance
+filing is not proof of currently effective coverage, and an empty filing list is
+not proof of no coverage. Verify authority and insurance with FMCSA before
+dispatch.

@@ -104,3 +104,85 @@ class ClassificationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class InsuranceSemanticsTests(unittest.TestCase):
+    """Insurance presence/absence must never be over-interpreted."""
+
+    def test_empty_insurance_array_is_not_proof_of_no_coverage(self):
+        payload = {"carrier": {"mc_number": "1", "insurance": [], "pendingIns": []}, "extra": {}}
+        result = normalize_carrier(payload, "1")
+        self.assertEqual(result["insurance"]["status"], "no_filing_records_returned")
+        self.assertIn("not automatically proof", result["insurance"]["verification_note"])
+
+    def test_returned_filing_requires_review(self):
+        payload = {
+            "carrier": {"mc_number": "1", "insurance": [{"insurer": "X"}]},
+            "extra": {},
+        }
+        result = normalize_carrier(payload, "1")
+        self.assertEqual(result["insurance"]["status"], "filings_returned_review_required")
+
+    def test_missing_insurance_data_is_unknown_not_uninsured(self):
+        payload = {"carrier": {"mc_number": "1"}, "extra": {}}
+        result = normalize_carrier(payload, "1")
+        self.assertEqual(result["insurance"]["status"], "unknown")
+
+
+class RegistrationIndependenceTests(unittest.TestCase):
+    def test_active_registration_does_not_create_authority(self):
+        payload = {
+            "carrier": {
+                "mc_number": "1",
+                "status_code": "A",
+                "authority": [{"common_stat": "N", "contract_stat": "N", "broker_stat": "N"}],
+            },
+            "extra": {},
+        }
+        result = normalize_carrier(payload, "1")
+        self.assertEqual(result["company"]["registration_status"], "active")
+        self.assertEqual(result["business_classification"]["current_roles"], [])
+        self.assertEqual(result["business_classification"]["display_category"], "unclassified")
+
+    def test_inactive_registration_with_active_authority_still_carrier(self):
+        payload = {
+            "carrier": {
+                "mc_number": "1",
+                "status_code": "I",
+                "authority": [{"common_stat": "A", "contract_stat": "N", "broker_stat": "N"}],
+            },
+            "extra": {},
+        }
+        result = normalize_carrier(payload, "1")
+        self.assertEqual(result["company"]["registration_status"], "inactive")
+        self.assertEqual(result["business_classification"]["display_category"], "carrier")
+
+
+class NormalizerRobustnessTests(unittest.TestCase):
+    def test_missing_carrier_object_raises(self):
+        with self.assertRaises(ValueError):
+            normalize_carrier({}, "1")
+        with self.assertRaises(ValueError):
+            normalize_carrier({"carrier": None}, "1")
+
+    def test_non_dict_authority_rows_are_ignored(self):
+        payload = {
+            "carrier": {"mc_number": "1", "authority": ["junk", 5, None]},
+            "extra": {"insurance": "not-a-list"},
+        }
+        result = normalize_carrier(payload, "1")
+        self.assertEqual(result["authority"]["records"], [])
+
+    def test_numeric_fields_coerced_safely(self):
+        payload = {
+            "carrier": {"mc_number": "1", "total_drivers": "not-a-number", "power_units": "12"},
+            "extra": {},
+        }
+        result = normalize_carrier(payload, "1")
+        self.assertIsNone(result["fleet"]["drivers"])
+        self.assertEqual(result["fleet"]["power_units"], 12)
+
+    def test_compact_dates_normalized(self):
+        payload = {"carrier": {"mc_number": "1", "add_date": "20200115"}, "extra": {}}
+        result = normalize_carrier(payload, "1")
+        self.assertEqual(result["dates"]["registered_since"], "2020-01-15")
