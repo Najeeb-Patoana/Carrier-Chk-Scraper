@@ -4,7 +4,6 @@ from pathlib import Path
 from threading import Lock
 from .config import OUTPUT_DIR
 
-
 _lock = Lock()
 
 
@@ -19,11 +18,9 @@ def job_dir(job_id: str) -> Path:
 def write_json(path: Path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_suffix(path.suffix + ".tmp")
+    serialized = json.dumps(data, indent=2, ensure_ascii=False, default=str)
     with _lock:
-        temp_path.write_text(
-            json.dumps(data, indent=2, ensure_ascii=False, default=str),
-            encoding="utf-8",
-        )
+        temp_path.write_text(serialized, encoding="utf-8")
         temp_path.replace(path)
 
 
@@ -37,7 +34,35 @@ def save_job(job: dict):
 
 def save_record(job_id: str, record: dict):
     mc = str(record.get("mc_number", "unknown"))
-    write_json(job_dir(job_id) / "records" / f"{mc}.json", record)
+    # MC values are numeric in this application; sanitize defensively for filenames.
+    safe_mc = "".join(ch for ch in mc if ch.isdigit()) or "unknown"
+    write_json(job_dir(job_id) / "records" / f"{safe_mc}.json", record)
+
+
+def load_record(job_id: str, mc_number: str):
+    safe_mc = "".join(ch for ch in str(mc_number) if ch.isdigit()) or "unknown"
+    path = job_dir(job_id) / "records" / f"{safe_mc}.json"
+    if not path.exists():
+        return None
+    try:
+        return read_json(path)
+    except (OSError, ValueError):
+        return None
+
+
+def load_all_records(job_id: str):
+    directory = job_dir(job_id) / "records"
+    if not directory.exists():
+        return []
+    records = []
+    for path in sorted(directory.glob("*.json"), key=lambda p: int(p.stem) if p.stem.isdigit() else -1):
+        try:
+            record = read_json(path)
+            if isinstance(record, dict):
+                records.append(record)
+        except (OSError, ValueError):
+            continue
+    return records
 
 
 def save_results(job_id: str, records: list):
@@ -48,11 +73,22 @@ def load_job(job_id: str):
     path = job_dir(job_id) / "job.json"
     if not path.exists():
         return None
-    return read_json(path)
+    try:
+        return read_json(path)
+    except (OSError, ValueError):
+        return None
 
 
 def load_results(job_id: str):
+    # Individual record files are the durable source of truth. This also means
+    # the results endpoint remains current between periodic results.json snapshots.
+    records = load_all_records(job_id)
+    if records:
+        return records
     path = job_dir(job_id) / "results.json"
     if not path.exists():
         return []
-    return read_json(path)
+    try:
+        return read_json(path)
+    except (OSError, ValueError):
+        return []

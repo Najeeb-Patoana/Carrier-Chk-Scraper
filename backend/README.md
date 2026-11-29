@@ -1,151 +1,100 @@
-# Carrier Lookup CRM
+# Carrier Lookup CRM — backend update
 
-A small FastAPI service that looks up MC numbers through the observed CarrierCHK endpoint:
+This package contains a compatible update for the backend `app/` package. It keeps the existing core routes and adds job resume/cancel endpoints.
 
-`GET https://carrierchk.com/api/carrier?type=mc&value={MC_NUMBER}`
+## Included
 
-It processes a numeric MC range (maximum 1,000 numbers per batch), normalizes the carrier fields, and stores results as JSON files. It does not use a browser.
+- `app/config.py` — centralized 5,000-record limit and conservative rate-limit settings.
+- `app/client.py` — one shared `httpx.AsyncClient`, connection reuse, `Retry-After` support (seconds or HTTP date), bounded exponential backoff with positive jitter, and explicit error classification.
+- `app/main.py` — sequential job processing, pauses a batch after persistent HTTP 429, periodic progress/results snapshots, restart recovery, resume and cancel routes.
+- `app/job_store.py` — atomic JSON writes and per-MC record files as durable source of truth.
+- `app/schemas.py` — validates inclusive ranges up to `MAX_JOB_SIZE`.
+- `app/normalizer.py` — defensive record-array handling and the authority/insurance classification model supplied in the conversation.
 
-## Important
+## Install safely (WSL)
 
-- Confirm that your use of CarrierCHK's endpoint is permitted by its terms and any applicable usage limits.
-- The default request delay is 1 second between MC lookups. Keep the rate conservative; increase it only if the service explicitly permits it.
-- HTTP 429 responses are retried with backoff. Do not attempt to bypass rate limits, authentication, CAPTCHA, or other access controls.
-- The service stores JSON only. Each record is saved separately and the batch is also written to `results.json` as it progresses.
-- A batch is limited to 1,000 MC numbers inclusive.
-- The in-memory job runner is intended for a single-process local/internal deployment. For production multi-worker deployments, move job execution to a durable queue.
+Run from your existing backend directory, not from the extracted ZIP directory:
 
-## 1. Install (Windows PowerShell)
+```bash
+# 1. Make a timestamped backup of the current app package
+cp -a app "app.backup.$(date +%Y%m%d-%H%M%S)"
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+# 2. Extract this ZIP somewhere temporary, then copy its app directory
+# Example if the ZIP is in ~/Downloads:
+mkdir -p /tmp/carrier-backend-update
+unzip ~/Downloads/carrier-lookup-backend-update.zip -d /tmp/carrier-backend-update
+cp -a /tmp/carrier-backend-update/app/. ./app/
+
+# 3. Install/update dependencies in your active environment
+pip install -r /tmp/carrier-backend-update/requirements.txt
+
+# 4. Check syntax and imports
+python -m compileall -q app
+python -c "from app.config import MAX_JOB_SIZE; from app.main import app; print('Max job size:', MAX_JOB_SIZE); print('Routes:', len(app.routes))"
+
+# 5. Start the API
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-If PowerShell blocks activation:
+If your ZIP was extracted to a different path, adjust the `/tmp/carrier-backend-update` path accordingly. Keep your existing `output/` directory; do not delete it. Existing per-MC records and jobs remain readable.
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
+## Configuration
+
+Defaults are deliberately conservative because CarrierCHK's actual request quota is unknown:
+
+- One request at a time.
+- 3 seconds between successful/ordinary completed lookups.
+- Up to 5 retries for HTTP 429 and transient network/server errors.
+- For HTTP 429, honors `Retry-After` when provided. If absent, waits approximately 30, 60, 120, 240, then 300 seconds (plus positive jitter), before pausing the job.
+- The 5,000 MC limit is inclusive: `end_mc - start_mc + 1`.
+
+Override settings with environment variables or a `.env` loader of your own. This app does not automatically load `.env`; export variables in the shell or configure your process manager.
+
+Example:
+
+```bash
+export REQUEST_DELAY_SECONDS=3
+export MAX_RETRIES=5
+export RETRY_BASE_SECONDS=30
+export RETRY_MAX_SECONDS=300
 ```
 
-## 2. Run
+## API compatibility and added routes
 
-```powershell
-uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+Existing routes are retained:
+
+- `GET /`
+- `GET /health`
+- `POST /api/lookup`
+- `POST /api/jobs`
+- `GET /api/jobs`
+- `GET /api/jobs/{job_id}`
+- `GET /api/jobs/{job_id}/results`
+- `GET /api/jobs/{job_id}/download`
+
+New routes:
+
+- `POST /api/jobs/{job_id}/resume` — resumes a paused/interrupted job. Previously successful and not-found MC records are skipped; errors and rate-limited records are retried.
+- `POST /api/jobs/{job_id}/cancel` — cancels a running job.
+
+The batch response still includes `job_id`, `start_mc`, `end_mc`, `total`, and `status`. Existing result fields are retained; error records now additionally expose `error_type`, `http_status`, and `retryable` where applicable. A 429 pause is represented as job status `paused` and record status `rate_limited`.
+
+## Important operational notes
+
+1. Do not launch multiple Uvicorn worker processes for this JSON-file/in-memory-task implementation. Use one worker (`--workers 1`, the default) so jobs and the shared client are managed by one process.
+2. A backend restart pauses active jobs. Resume them through the new resume endpoint or Swagger UI. Completed/not-found records are not repeated.
+3. Each lookup is written to `output/jobs/<job_id>/records/<mc>.json`; the aggregate `results.json` is periodically refreshed and rebuilt at job completion/pause. This limits large repeated JSON writes while retaining per-record durability.
+4. Persistent HTTP 429 responses pause a job after retries. Do not lower delays or increase concurrency to bypass provider restrictions. Contact CarrierCHK for its documented rate limits if 429s continue.
+5. This update does not include the separate React frontend. The existing frontend can continue using the existing routes; to expose Resume/Cancel buttons, wire them to the two added endpoints.
+6. JSON-file storage is suitable for a single-process local tool. For multi-user or multi-worker production use, migrate job state and records to a transactional database/queue.
+
+## Quick verification
+
+After starting the server:
+
+```bash
+curl http://127.0.0.1:8000/health
+curl http://127.0.0.1:8000/
 ```
 
-Open:
-
-- API documentation: http://127.0.0.1:8000/docs
-- Health check: http://127.0.0.1:8000/health
-
-## 3. Test one MC
-
-```powershell
-Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8000/api/lookup `
-  -ContentType "application/json" `
-  -Body '{"mc_number":"658934"}'
-```
-
-## 4. Start a batch
-
-Example: MC 658900 through 658999 (100 lookups).
-
-```powershell
-$job = Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8000/api/jobs `
-  -ContentType "application/json" `
-  -Body '{"start_mc":658900,"end_mc":658999,"request_delay_seconds":1.0}'
-
-$job
-```
-
-The API returns a `job_id`. Poll progress:
-
-```powershell
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/jobs/$($job.job_id)"
-```
-
-Get results:
-
-```powershell
-Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/jobs/$($job.job_id)/results"
-```
-
-Download the JSON file:
-
-```powershell
-Invoke-WebRequest `
-  -Uri "http://127.0.0.1:8000/api/jobs/$($job.job_id)/download" `
-  -OutFile ".\carrier-results.json"
-```
-
-## 5. Batch range rules
-
-- `start_mc` and `end_mc` are inclusive.
-- `end_mc` must be greater than or equal to `start_mc`.
-- A request cannot exceed 1,000 MC numbers.
-- A lookup that returns no carrier is recorded with `lookup_status: "not_found"`.
-- A request that fails after retries is recorded with `lookup_status: "error"` and an error message.
-- Missing fields remain `null`; they are not fabricated.
-
-## 6. JSON output layout
-
-```text
-output/
-└── jobs/
-    └── <job_id>/
-        ├── job.json
-        ├── results.json
-        └── records/
-            ├── 658900.json
-            ├── 658901.json
-            └── ...
-```
-
-## 7. API endpoints
-
-| Method | Endpoint | Purpose |
-|---|---|---|
-| GET | `/health` | Health check |
-| POST | `/api/lookup` | Look up one MC |
-| POST | `/api/jobs` | Start an MC range job |
-| GET | `/api/jobs` | List jobs |
-| GET | `/api/jobs/{job_id}` | Read job progress |
-| GET | `/api/jobs/{job_id}/results` | Read current results |
-| GET | `/api/jobs/{job_id}/download` | Download aggregate JSON |
-
-## Notes on source fields
-
-The normalizer maps CarrierCHK's observed `carrier` and `extra` response objects. Authority status codes are mapped as `A = Active`, `I = Inactive`, and `N = No Authority`. The original authority records and insurance policy objects are retained in the output for traceability.
-
-The API response's `power_units` and `total_power_units` may differ in some records. The output uses the first available field in this order: `power_units`, `total_power_units`, `nbr_power_unit`. Fleet equipment counts are taken from the corresponding owned/leased source fields.
-
-Insurance is labeled `Not on File` when no policy records or pending filings are returned and the carrier status is present. Validate this interpretation against CarrierCHK's displayed wording before using it for operational decisions.
-
-## Business-role classification and insurance interpretation
-
-Each normalized result includes `business_classification` with separate current, historical, and pending roles:
-
-- `current_roles`: only roles whose authority status is `A` (active).
-- `historical_roles`: roles supported by explicit granted-authority history or revocation records.
-- `pending_roles`: roles with a pending application flag. Pending is not active authority.
-- `display_label` / `display_category`: frontend-friendly classification. Use these for the visible role badge.
-- `is_carrier` / `is_broker`: role evidence exists now or historically. These are **not** current-authority checks.
-- `is_current_carrier` / `is_current_broker`: safe booleans for current active-authority checks.
-
-`status_code` is kept as `company.registration_status`; it does not determine broker/carrier role. `carrier_operation` and `classdef` are operational classifications, not role classifiers. Unknown `carship` values are preserved under `source_metadata` and are not used to guess a role.
-
-Insurance arrays are preserved as `insurance.filings` and `insurance.pending_filings`. The normalizer deliberately does not call every returned filing an active policy: a filing's effective status must be evaluated from its actual coverage dates, cancellation/revocation information, insurer, and required coverage limits. Empty arrays produce `no_filing_records_returned`, not a definitive statement that the company has no insurance anywhere.
-
-Run the normalization tests from the project root:
-
-```powershell
-python -m unittest discover -s tests -v
-```
-
-The classification is an evidence-based interpretation of the CarrierCHK response fields. Verify critical operating-authority and insurance decisions against the authoritative FMCSA records before dispatch or onboarding.
+Create a small test job in Swagger at `/docs` before attempting a large range. The provider's actual rate limit is not known, so no fixed request frequency can be guaranteed.
